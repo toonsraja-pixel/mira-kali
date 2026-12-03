@@ -833,7 +833,10 @@ def _toonstream_search_series_urls(show_name: str) -> List[str]:
                 if _r.status_code != 200:
                     continue
                 _j = _r.json()
-                _found: List[str] = []
+                from rapidfuzz import fuzz as _ts_fuzz
+                _clean_full_target = re.sub(r'\s+', ' ', re.sub(r'[:–—\-\|\!\?\.\'\"]', ' ', _sq)).strip().lower()
+                _scored_found: List[tuple[int, str]] = []
+                _seen_full_urls: set[str] = set()
                 for _item in _j.get("data", []):
                     if _item.get("type") in ("series", "anime"):
                         item_title = _item.get("title", "") or _item.get("name", "")
@@ -842,9 +845,19 @@ def _toonstream_search_series_urls(show_name: str) -> List[str]:
                             continue
                         _path = _item.get("url", "")
                         _full = _path if _path.startswith("http") else f"https://{domain}{_path}"
-                        if _full not in _found:
-                            _found.append(_full)
-                if _found:
+                        if _full not in _seen_full_urls:
+                            _seen_full_urls.add(_full)
+                            _clean_item = re.sub(r'\s+', ' ', re.sub(r'[:–—\-\|\!\?\.\'\"]', ' ', item_title)).strip().lower()
+                            _full_score = int(_ts_fuzz.token_sort_ratio(_clean_full_target, _clean_item)) if item_title else 50
+                            _scored_found.append((_full_score, _full))
+                if _scored_found:
+                    _scored_found.sort(key=lambda x: x[0], reverse=True)
+                    # If we have a strong full-title match (>=85), exclude lower-scoring prefix collisions
+                    # (e.g. 'Dragon Ball Super: Beerus' must not return 'Dragon Ball Super').
+                    if _scored_found[0][0] >= 85:
+                        _found = [u for sc, u in _scored_found if sc >= 85]
+                    else:
+                        _found = [u for _, u in _scored_found]
                     logger.debug("Toonstream AJAX '%s' → %s", q, _found)
                     _toonstream_search_cache[cache_key] = _found
                     return _found
@@ -2109,14 +2122,21 @@ def extract_as_cdn_from_animesalt(
                 if series_links:
                     from rapidfuzz import fuzz as _fuzz
                     best_href = None
+                    best_title = ""
                     best_score = 0
                     for href, title in series_links:
-                        score = _fuzz.token_sort_ratio(show_name.lower(), title.lower()) if title else 50
+                        score = _fuzz.token_sort_ratio(show_name.lower(), title.lower()) if title else 0
                         if score > best_score:
                             best_score = score
                             best_href = href
-                    series_url = best_href or series_links[0][0]
-                    _animesalt_show_cache[cache_key] = series_url
+                            best_title = title
+                    if best_href and (best_score >= 65 or _is_title_match(show_name, best_title, min_score=65)):
+                        series_url = best_href
+                        _animesalt_show_cache[cache_key] = series_url
+                    else:
+                        logger.debug("AnimeSalt.me best candidate rejected (%d%%): '%s' vs '%s'", best_score, show_name, best_title)
+                        _animesalt_show_cache[cache_key] = False
+                        return None
                 else:
                     _animesalt_show_cache[cache_key] = False
                     return None
@@ -2166,40 +2186,65 @@ def extract_as_cdn_from_animesalt(
     return None
 
 
-def extract_ruby_url_from_toonstream(show_name: str, season: int = 1, episode: int = 1, direct_url: str = "", is_movie: bool = False) -> Optional[str]:
-    """Extract Ruby server iframe from Toonstream/AnimeDekho episode or movie page."""
-    if SERVER_UG_SOURCE == "animedekho" or ("animedekho" in direct_url):
-        try:
-            ad_stream = extract_animedekho_stream(
-                show_name, season=season, episode=episode,
-                direct_url=direct_url if ("animedekho" in direct_url) else ""
-            )
-            if ad_stream:
-                logger.info("Extracted Server UG stream URL from AnimeDekho: %s", ad_stream)
-                return ad_stream
-        except Exception as exc:
-            logger.debug("AnimeDekho stream extraction failed for %s S%dE%d: %s", show_name, season, episode, exc)
+def _toonstream_page_matches_show(soup: BeautifulSoup, show_name: str) -> bool:
+    """
+    Verify an unconfirmed (slug-guessed) Toonstream episode/movie page actually belongs
+    to `show_name` rather than a prefix collision (e.g. 'Dragon Ball Super 1x5' vs
+    'Dragon Ball Super: Beerus').
+    """
+    title_el = soup.find("title") or soup.find("h1")
+    if not title_el:
+        return True
+    raw = title_el.get_text(" ", strip=True)
+    if not raw:
+        return True
+    cleaned = re.sub(r'\s*[-–|]\s*ToonStream.*$', '', raw, flags=re.IGNORECASE).strip()
+    cleaned = re.sub(r'\s+\d+\s*x\s*\d+.*$', '', cleaned, flags=re.IGNORECASE).strip()
+    if not cleaned:
+        return True
 
-    slug_candidates = _get_toonstream_slug_candidates(show_name)
+    # If target has a colon subtitle (e.g. 'Dragon Ball Super: Beerus'), require full-title match
+    # when the page title does not contain the subtitle, preventing parent-series collisions.
+    if ":" in show_name:
+        from rapidfuzz import fuzz as _ts_page_fuzz
+        _norm = lambda s: re.sub(r'\s+', ' ', re.sub(r'[:–—\-\|\!\?\.\'\"]', ' ', s)).strip().lower()
+        if _ts_page_fuzz.token_sort_ratio(_norm(show_name), _norm(cleaned)) >= 72:
+            return True
+        return False
 
-    candidate_urls = []
+    return _is_title_match(show_name, cleaned, min_score=65)
+
+
+def _collect_toonstream_ep_candidates(
+    show_name: str,
+    season: int = 1,
+    episode: int = 1,
+    direct_url: str = "",
+    is_movie: bool = False,
+) -> tuple[List[str], bool]:
+    """
+    Discover candidate Toonstream episode/movie URLs while locking onto the confirmed
+    series when found in ep_map / search results so colon-split slug guessing never
+    collides with an unrelated series (e.g. 'Dragon Ball Super' vs 'Dragon Ball Super: Beerus').
+    Returns (unique_candidates, series_confirmed).
+    """
+    candidate_urls: List[str] = []
+    series_confirmed = False
+
     if direct_url:
         direct_url = direct_url.strip()
-        # If user passed a specific episode URL with matching -SxE format, use directly
+        series_confirmed = True
         if "/episode/" in direct_url:
             m_ep = re.search(r'-(\d+)x(\d+)(?:[^0-9]|$)', direct_url, re.I)
             if m_ep:
-                # If the episode URL matches target episode, put at front
                 if int(m_ep.group(1)) == season and int(m_ep.group(2)) == episode:
                     candidate_urls.append(direct_url)
                 else:
-                    # Target episode is different — construct URL with target episode number
                     target_ep_url = re.sub(r'-\d+x\d+(?=[^0-9]|$)', f'-{season}x{episode}', direct_url)
                     candidate_urls.append(target_ep_url)
             else:
                 candidate_urls.append(direct_url)
         elif "/series/" in direct_url or "/season/" in direct_url or "/anime/" in direct_url:
-            # User passed a series/season URL — extract target episode link from series page
             try:
                 sr = _toonstream_get(direct_url, timeout=5)
                 if sr.status_code == 200:
@@ -2217,62 +2262,102 @@ def extract_ruby_url_from_toonstream(show_name: str, season: int = 1, episode: i
         else:
             candidate_urls.append(direct_url)
 
-    # ── Pre-pass: discover actual episode URL from series page ───────────────────────
-    if not is_movie:
+    if not is_movie and not direct_url:
         ep_pattern = re.compile(rf"-{season}x{episode}(?:[^0-9]|$)", re.IGNORECASE)
         cache_key = (show_name.lower(), season)
 
-        # Check if we already found the working series base URL for this show
-        cached_series_url = _toonstream_series_cache.get(cache_key)
-        if cached_series_url:
-            try:
-                sr = _toonstream_get(cached_series_url, timeout=4)
-                if sr.status_code == 200:
-                    sr_soup = BeautifulSoup(sr.text, "html.parser")
-                    for a in sr_soup.find_all("a", href=True):
-                        href = a["href"]
-                        if "/episode/" in href and ep_pattern.search(href):
-                            domain = urlparse(cached_series_url).netloc
-                            full = href if href.startswith("http") else f"https://{domain}{href}"
-                            if full not in candidate_urls:
-                                candidate_urls.insert(0, full)
-                            break
-            except Exception:
-                pass
+        # 1. Pre-built episode map (authoritative series & season match)
+        ep_map = _get_or_fetch_toonstream_episode_map(show_name, season)
+        if ep_map:
+            series_confirmed = True
+            if episode in ep_map:
+                candidate_urls.insert(0, _encode_url_path(ep_map[episode]))
+            else:
+                # Episode not in cached/indexed season map yet — probe ONLY the exact
+                # same series' episode URL pattern, never fall back to colon-split slugs.
+                sample_url = next(iter(ep_map.values()))
+                derived, n_sub = re.subn(
+                    rf"-{season}x\d+(?=[^0-9]|$)",
+                    f"-{season}x{episode}",
+                    sample_url,
+                    count=1,
+                    flags=re.IGNORECASE,
+                )
+                if n_sub > 0:
+                    derived_path = urlparse(derived).path
+                    candidate_urls.append(_encode_url_path(derived))
+                    for domain in TOONSTREAM_DOMAINS:
+                        if _domain_ok(domain):
+                            candidate_urls.append(_encode_url_path(f"https://{domain}{derived_path}"))
 
-        # ── Live-search pre-pass via AJAX API (handles colons, subtitles, suffix words) ─
-        if not candidate_urls:
-            for _base_url in _toonstream_search_series_urls(show_name):
-                _d = urlparse(_base_url).netloc
-                for _s_url in [f"{_base_url.rstrip('/')}/season/{season}", _base_url]:
-                    try:
-                        _sr = _toonstream_get(_s_url, timeout=4)
-                        if _sr.status_code != 200:
-                            continue
-                        _sr_soup = BeautifulSoup(_sr.text, "html.parser")
-                        _found_ep = False
-                        for _a in _sr_soup.find_all("a", href=True):
-                            _href = _a["href"]
-                            if "/episode/" in _href and ep_pattern.search(_href):
-                                _full_ep = _href if _href.startswith("http") else f"https://{_d}{_href}"
-                                if _full_ep not in candidate_urls:
-                                    candidate_urls.insert(0, _full_ep)
-                                _found_ep = True
+        # 2. Cached series URL check (when ep_map didn't already confirm candidates)
+        if not series_confirmed:
+            cached_series_url = _toonstream_series_cache.get(cache_key)
+            if cached_series_url:
+                try:
+                    sr = _toonstream_get(cached_series_url, timeout=4)
+                    if sr.status_code == 200:
+                        sr_soup = BeautifulSoup(sr.text, "html.parser")
+                        for a in sr_soup.find_all("a", href=True):
+                            href = a["href"]
+                            if "/episode/" in href and ep_pattern.search(href):
+                                domain = urlparse(cached_series_url).netloc
+                                full = href if href.startswith("http") else f"https://{domain}{href}"
+                                if full not in candidate_urls:
+                                    candidate_urls.insert(0, _encode_url_path(full))
+                                series_confirmed = True
                                 break
-                        if _found_ep:
-                            _toonstream_series_cache[cache_key] = _s_url
-                            break
-                    except Exception:
-                        pass
-                if candidate_urls:
-                    break
+                except Exception:
+                    pass
 
-        # ── Slug-guessing fallback ────────────────────────────────────────────────────
-        if not candidate_urls:
+        # 3. Live-search via AJAX API (locks to matched series even if ep_map is empty)
+        if not series_confirmed and not candidate_urls:
+            matched_series = _toonstream_search_series_urls(show_name)
+            if matched_series:
+                series_confirmed = True
+                for _base_url in matched_series:
+                    _d = urlparse(_base_url).netloc
+                    for _s_url in [f"{_base_url.rstrip('/')}/season/{season}", _base_url]:
+                        try:
+                            _sr = _toonstream_get(_s_url, timeout=4)
+                            if _sr.status_code != 200:
+                                continue
+                            _sr_soup = BeautifulSoup(_sr.text, "html.parser")
+                            _found_ep = False
+                            for _a in _sr_soup.find_all("a", href=True):
+                                _href = _a["href"]
+                                if "/episode/" in _href and ep_pattern.search(_href):
+                                    _full_ep = _href if _href.startswith("http") else f"https://{_d}{_href}"
+                                    if _full_ep not in candidate_urls:
+                                        candidate_urls.insert(0, _encode_url_path(_full_ep))
+                                    _found_ep = True
+                                    break
+                            if _found_ep:
+                                _toonstream_series_cache[cache_key] = _s_url
+                                break
+                        except Exception:
+                            pass
+                    if candidate_urls:
+                        break
+                # If not listed on the series page yet, derive episode URLs ONLY from matched series slugs
+                if not candidate_urls:
+                    for _base_url in matched_series:
+                        _slug = urlparse(_base_url).path.strip("/").split("/")[-1]
+                        if _slug:
+                            for domain in TOONSTREAM_DOMAINS:
+                                if _domain_ok(domain):
+                                    candidate_urls.append(_encode_url_path(f"https://{domain}/episode/{_slug}-{season}x{episode}/"))
+
+    # 4. Slug-guessing fallback ONLY when no series was confirmed by ep_map / search / direct_url
+    if not series_confirmed:
+        slug_candidates = _get_toonstream_slug_candidates(show_name)
+        if not is_movie and not candidate_urls:
+            ep_pattern = re.compile(rf"-{season}x{episode}(?:[^0-9]|$)", re.IGNORECASE)
+            cache_key = (show_name.lower(), season)
             for domain in TOONSTREAM_DOMAINS:
                 if not _domain_ok(domain):
                     continue
-                for slug in slug_candidates[:4]:  # limit to top 4 slugs for speed
+                for slug in slug_candidates[:4]:
                     for series_path in [
                         f"/series/{slug}/season/{season}",
                         f"/series/{slug}/",
@@ -2285,17 +2370,20 @@ def extract_ruby_url_from_toonstream(show_name: str, season: int = 1, episode: i
                             if sr.status_code != 200:
                                 continue
                             sr_soup = BeautifulSoup(sr.text, "html.parser")
+                            if not _toonstream_page_matches_show(sr_soup, show_name):
+                                continue
                             found_ep = False
                             for a in sr_soup.find_all("a", href=True):
                                 href = a["href"]
                                 if "/episode/" in href and ep_pattern.search(href):
                                     full = href if href.startswith("http") else f"https://{domain}{href}"
                                     if full not in candidate_urls:
-                                        candidate_urls.insert(0, full)
+                                        candidate_urls.insert(0, _encode_url_path(full))
                                     found_ep = True
                                     break
                             if found_ep:
                                 _toonstream_series_cache[cache_key] = s_url
+                                series_confirmed = True
                                 break
                         except Exception:
                             pass
@@ -2304,36 +2392,60 @@ def extract_ruby_url_from_toonstream(show_name: str, season: int = 1, episode: i
                 if candidate_urls:
                     break
 
-    seen_urls = set(candidate_urls)
-    for domain in TOONSTREAM_DOMAINS:
-        if not _domain_ok(domain):
-            continue
-        for slug in slug_candidates[:6]:
-            if is_movie:
-                cands = [
-                    f"https://{domain}/movie/{slug}/",
-                    f"https://{domain}/movies/{slug}/",
-                    f"https://{domain}/anime/{slug}/",
-                    f"https://{domain}/{slug}/",
-                ]
-            else:
-                ep_slug = f"{slug}-{season}x{episode}"
-                cands = [f"https://{domain}/episode/{ep_slug}/"]
+        if not series_confirmed:
+            for domain in TOONSTREAM_DOMAINS:
+                if not _domain_ok(domain):
+                    continue
+                for slug in slug_candidates:
+                    if is_movie:
+                        candidate_urls.extend([
+                            f"https://{domain}/movie/{slug}/",
+                            f"https://{domain}/movies/{slug}/",
+                            f"https://{domain}/anime/{slug}/",
+                            f"https://{domain}/{slug}/",
+                        ])
+                    else:
+                        ep_slug = f"{slug}-{season}x{episode}"
+                        candidate_urls.append(f"https://{domain}/episode/{ep_slug}/")
 
-            for u in cands:
-                if u not in seen_urls:
-                    seen_urls.add(u)
-                    candidate_urls.append(u)
+    seen_urls: set = set()
+    unique_candidates: List[str] = []
+    for u in candidate_urls:
+        if u and u not in seen_urls:
+            seen_urls.add(u)
+            unique_candidates.append(u)
+    return unique_candidates, series_confirmed
 
-    for ep_url in candidate_urls:
-        # Derive domain from URL for dead-domain tracking
-        _ep_domain = ep_url.split("/")[2] if ep_url.startswith("https://") else ""
+
+def extract_ruby_url_from_toonstream(show_name: str, season: int = 1, episode: int = 1, direct_url: str = "", is_movie: bool = False) -> Optional[str]:
+    """Extract Ruby server iframe from Toonstream/AnimeDekho episode or movie page."""
+    if SERVER_UG_SOURCE == "animedekho" or ("animedekho" in direct_url):
+        try:
+            ad_stream = extract_animedekho_stream(
+                show_name, season=season, episode=episode,
+                direct_url=direct_url if ("animedekho" in direct_url) else ""
+            )
+            if ad_stream:
+                logger.info("Extracted Server UG stream URL from AnimeDekho: %s", ad_stream)
+                return ad_stream
+        except Exception as exc:
+            logger.debug("AnimeDekho stream extraction failed for %s S%dE%d: %s", show_name, season, episode, exc)
+
+    unique_candidates, series_confirmed = _collect_toonstream_ep_candidates(
+        show_name, season=season, episode=episode, direct_url=direct_url, is_movie=is_movie
+    )
+
+    for ep_url in unique_candidates:
         try:
             resp = _toonstream_get(ep_url, timeout=10)
             if resp.status_code != 200:
                 continue
 
             soup = BeautifulSoup(resp.text, "html.parser")
+            if not series_confirmed and not _toonstream_page_matches_show(soup, show_name):
+                logger.debug("Toonstream title mismatch on guessed URL %s for '%s'", ep_url, show_name)
+                continue
+
             option_divs = soup.find_all("div", id=re.compile(r"option|player", re.I))
             if not option_divs:
                 option_divs = [soup]
@@ -2381,139 +2493,9 @@ def extract_toonstream_all_servers(
     Extract Server UG (as-cdn/ruby), Server MG (satoru.one), and Server PG (vidara.to) stream URLs from Toonstream.
     Returns (ug_url, mg_url, pg_url) tuple.
     """
-    slug_candidates = _get_toonstream_slug_candidates(show_name)
-    candidate_urls = []
-    if direct_url:
-        direct_url = direct_url.strip()
-        if "/episode/" in direct_url:
-            m_ep = re.search(r'-(\d+)x(\d+)(?:[^0-9]|$)', direct_url, re.I)
-            if m_ep:
-                if int(m_ep.group(1)) == season and int(m_ep.group(2)) == episode:
-                    candidate_urls.append(direct_url)
-                else:
-                    target_ep_url = re.sub(r'-\d+x\d+(?=[^0-9]|$)', f'-{season}x{episode}', direct_url)
-                    candidate_urls.append(target_ep_url)
-            else:
-                candidate_urls.append(direct_url)
-        elif "/series/" in direct_url or "/season/" in direct_url or "/anime/" in direct_url:
-            try:
-                sr = _toonstream_get(direct_url, timeout=5)
-                if sr.status_code == 200:
-                    sr_soup = BeautifulSoup(sr.text, "html.parser")
-                    ep_pat = re.compile(rf"-{season}x{episode}(?:[^0-9]|$)", re.IGNORECASE)
-                    for a in sr_soup.find_all("a", href=True):
-                        href = a["href"]
-                        if "/episode/" in href and ep_pat.search(href):
-                            domain = urlparse(direct_url).netloc
-                            full_url = href if href.startswith("http") else f"https://{domain}{href}"
-                            candidate_urls.append(full_url)
-                            break
-            except Exception:
-                pass
-        else:
-            candidate_urls.append(direct_url)
-
-    if not is_movie:
-        # 1. Use pre-built episode map if available (direct hit, zero guessing)
-        ep_map = _get_or_fetch_toonstream_episode_map(show_name, season)
-        if ep_map and episode in ep_map:
-            candidate_urls.insert(0, _encode_url_path(ep_map[episode]))
-
-        ep_pattern = re.compile(rf"-{season}x{episode}(?:[^0-9]|$)", re.IGNORECASE)
-        cache_key = (show_name.lower(), season)
-        cached_series_url = _toonstream_series_cache.get(cache_key)
-        if cached_series_url:
-            try:
-                sr = _toonstream_get(cached_series_url, timeout=4)
-                if sr.status_code == 200:
-                    sr_soup = BeautifulSoup(sr.text, "html.parser")
-                    for a in sr_soup.find_all("a", href=True):
-                        href = a["href"]
-                        if "/episode/" in href and ep_pattern.search(href):
-                            domain = urlparse(cached_series_url).netloc
-                            full = href if href.startswith("http") else f"https://{domain}{href}"
-                            if full not in candidate_urls:
-                                candidate_urls.insert(0, full)
-                            break
-            except Exception:
-                pass
-
-        if not candidate_urls:
-            for _base_url in _toonstream_search_series_urls(show_name):
-                _d = urlparse(_base_url).netloc
-                for _s_url in [f"{_base_url.rstrip('/')}/season/{season}", _base_url]:
-                    try:
-                        _sr = _toonstream_get(_s_url, timeout=4)
-                        if _sr.status_code != 200:
-                            continue
-                        _sr_soup = BeautifulSoup(_sr.text, "html.parser")
-                        _found_ep = False
-                        for _a in _sr_soup.find_all("a", href=True):
-                            _href = _a["href"]
-                            if "/episode/" in _href and ep_pattern.search(_href):
-                                _full_ep = _href if _href.startswith("http") else f"https://{_d}{_href}"
-                                if _full_ep not in candidate_urls:
-                                    candidate_urls.insert(0, _full_ep)
-                                _found_ep = True
-                                break
-                        if _found_ep:
-                            _toonstream_series_cache[cache_key] = _s_url
-                            break
-                    except Exception:
-                        pass
-                if candidate_urls:
-                    break
-
-        if not candidate_urls:
-            for domain in TOONSTREAM_DOMAINS:
-                if not _domain_ok(domain):
-                    continue
-                for slug in slug_candidates[:4]:
-                    for series_path in [
-                        f"/series/{slug}/season/{season}",
-                        f"/series/{slug}/",
-                        f"/anime/{slug}/season/{season}",
-                        f"/anime/{slug}/",
-                    ]:
-                        s_url = f"https://{domain}{series_path}"
-                        try:
-                            sr = _toonstream_get(s_url, timeout=4)
-                            if sr.status_code != 200:
-                                continue
-                            sr_soup = BeautifulSoup(sr.text, "html.parser")
-                            found_ep = False
-                            for a in sr_soup.find_all("a", href=True):
-                                href = a["href"]
-                                if "/episode/" in href and ep_pattern.search(href):
-                                    full = href if href.startswith("http") else f"https://{domain}{href}"
-                                    if full not in candidate_urls:
-                                        candidate_urls.insert(0, full)
-                                    found_ep = True
-                                    break
-                            if found_ep:
-                                _toonstream_series_cache[cache_key] = s_url
-                                break
-                        except Exception:
-                            pass
-                    if candidate_urls:
-                        break
-                if candidate_urls:
-                    break
-
-    for domain in TOONSTREAM_DOMAINS:
-        if not _domain_ok(domain):
-            continue
-        for slug in slug_candidates:
-            if is_movie:
-                candidate_urls.extend([
-                    f"https://{domain}/movie/{slug}/",
-                    f"https://{domain}/movies/{slug}/",
-                    f"https://{domain}/anime/{slug}/",
-                    f"https://{domain}/{slug}/",
-                ])
-            else:
-                ep_slug = f"{slug}-{season}x{episode}"
-                candidate_urls.append(f"https://{domain}/episode/{ep_slug}/")
+    unique_candidates, series_confirmed = _collect_toonstream_ep_candidates(
+        show_name, season=season, episode=episode, direct_url=direct_url, is_movie=is_movie
+    )
 
     ug_found = None
     mg_found = None
@@ -2543,6 +2525,10 @@ def extract_toonstream_all_servers(
                 return (None, None, None)
 
             soup = BeautifulSoup(resp.text, "html.parser")
+            if not series_confirmed and not _toonstream_page_matches_show(soup, show_name):
+                logger.debug("Toonstream title mismatch on guessed URL %s for '%s'", ep_url, show_name)
+                return (None, None, None)
+
             option_divs = soup.find_all("div", id=re.compile(r"option|player", re.I))
             if not option_divs:
                 option_divs = [soup]
@@ -2556,30 +2542,23 @@ def extract_toonstream_all_servers(
             logger.debug("Toonstream attempt failed for %s: %s", ep_url, exc)
         return (None, None, None)
 
-    # Deduplicate while preserving order
-    seen_urls: set = set()
-    unique_candidates = []
-    for u in candidate_urls:
-        if u not in seen_urls:
-            seen_urls.add(u)
-            unique_candidates.append(u)
-
-    max_workers = min(len(unique_candidates), 8)
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = {executor.submit(_try_ep_url, u): u for u in unique_candidates}
-        for fut in _outer_as_completed(futures):
-            ug_url, mg_url, pg_url = fut.result()
-            if ug_url and not ug_found:
-                ug_found = ug_url
-            if mg_url and not mg_found:
-                mg_found = mg_url
-            if pg_url and not pg_found:
-                pg_found = pg_url
-            if ug_found and mg_found and pg_found:
-                # Cancel remaining futures early
-                for f in futures:
-                    f.cancel()
-                break
+    if unique_candidates:
+        max_workers = min(len(unique_candidates), 8)
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = {executor.submit(_try_ep_url, u): u for u in unique_candidates}
+            for fut in _outer_as_completed(futures):
+                ug_url, mg_url, pg_url = fut.result()
+                if ug_url and not ug_found:
+                    ug_found = ug_url
+                if mg_url and not mg_found:
+                    mg_found = mg_url
+                if pg_url and not pg_found:
+                    pg_found = pg_url
+                if ug_found and mg_found and pg_found:
+                    # Cancel remaining futures early
+                    for f in futures:
+                        f.cancel()
+                    break
 
     if not ug_found:
         if SERVER_UG_SOURCE != "animedekho":
@@ -2733,6 +2712,8 @@ def _satoru_search_show(show_name: str, season: int = 1) -> tuple[int, str] | No
 
     # ── 1. Direct watch URL pre-pass (Fastest & 100% reliable) ──────────────────────
     slug_candidates = _get_satoru_slug_candidates(show_name, season=season)
+    _colon_sub = show_name.split(":", 1)[1].strip() if ":" in show_name else ""
+    _colon_sub_slug = re.sub(r'[^a-z0-9]+', '-', _colon_sub.lower()).strip('-') if _colon_sub else ""
     for slug in slug_candidates:
         watch_url = f"https://satoru.one/watch/{slug}"
         try:
@@ -2740,6 +2721,13 @@ def _satoru_search_show(show_name: str, season: int = 1) -> tuple[int, str] | No
             if rw.status_code == 200:
                 m = re.search(r'const\s+movieId\s*=\s*(\d+)', rw.text)
                 if m:
+                    if _colon_sub_slug and _colon_sub_slug not in slug:
+                        _sp = BeautifulSoup(rw.text, "html.parser")
+                        _pt = (_sp.find("h2") or _sp.find("h1") or _sp.find("title"))
+                        _pt_txt = _pt.get_text(" ", strip=True) if _pt else ""
+                        if _pt_txt and _colon_sub.lower() not in _pt_txt.lower():
+                            logger.debug("Satoru direct slug '%s' title '%s' lacks subtitle '%s', skipping", slug, _pt_txt, _colon_sub)
+                            continue
                     movie_id = int(m.group(1))
                     logger.info("Satoru.one direct match: '%s' S%d (id=%d, slug=%s)", show_name, season, movie_id, slug)
                     _satoru_show_cache[cache_key] = (movie_id, slug)

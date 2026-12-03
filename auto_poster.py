@@ -526,7 +526,7 @@ def check_and_update_airing_posts(
             if avail_count > 0 and expected_eps <= avail_count + 3:
                 if expected_eps > avail_count:
                     avail_count = expected_eps
-            elif avail_count == 0 and expected_eps <= 26:
+            elif avail_count == 0 and max_ex == 0 and expected_eps <= 26:
                 # Post is brand new and sources haven't indexed yet
                 avail_count = expected_eps
 
