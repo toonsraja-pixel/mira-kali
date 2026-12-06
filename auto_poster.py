@@ -4807,7 +4807,9 @@ class AutoPosterApp(ctk.CTk):
                     clean_slug = re.sub(r'-(?:hindi|dub|multi-audio|season-\d+).*', '', clean_slug, flags=re.I)
                     show_name = clean_slug.replace("-", " ").title()
             elif ad_url:
-                show_name = ad_url.rstrip("/").split("/")[-1].replace("-", " ").title()
+                clean_ad_slug = ad_url.split("?")[0].rstrip("/").split("/")[-1]
+                clean_ad_slug = re.sub(r'-\d+x\d+$', '', clean_ad_slug, flags=re.I)
+                show_name = clean_ad_slug.replace("-", " ").title()
             elif an_url:
                 m_slug = re.search(r'/(?:watch|anime)/([^/?#]+)', an_url)
                 if m_slug:
@@ -4935,6 +4937,33 @@ class AutoPosterApp(ctk.CTk):
             except Exception:
                 pass
 
+        # Auto-detect season / episode range from AnimeDekho URL if provided
+        if ad_url and ("/episode/" in ad_url or "/epi/" in ad_url):
+            m_ad_se = re.search(r'-(\d+)x(\d+)(?:/|\?|$)', ad_url, re.I)
+            if m_ad_se:
+                ad_s, ad_ep = int(m_ad_se.group(1)), int(m_ad_se.group(2))
+                if ad_s > 0 and season == 1:
+                    season = ad_s
+                    if hasattr(self, "_ext_season_var"):
+                        self._ext_season_var.set(str(season))
+                if ad_ep > 0 and start_ep == 1 and end_ep in (1, 12):
+                    start_ep = ad_ep
+                    end_ep = ad_ep
+                    if hasattr(self, "_ext_start_ep_var"):
+                        self._ext_start_ep_var.set(str(start_ep))
+                    if hasattr(self, "_ext_end_ep_var"):
+                        self._ext_end_ep_var.set(str(end_ep))
+        elif ad_url and "/series" in ad_url and (end_ep == 12 or end_ep <= 1):
+            try:
+                from stream_extractor import count_animedekho_episodes
+                ad_cnt = count_animedekho_episodes(show_name, season=season, direct_url=ad_url)
+                if ad_cnt > 0:
+                    end_ep = ad_cnt
+                    if hasattr(self, "_ext_end_ep_var"):
+                        self._ext_end_ep_var.set(str(end_ep))
+            except Exception:
+                pass
+
         # Auto-detect season & episode if single Byse URL/code is provided
         if db_url and (end_ep == 12 or end_ep <= 1):
             try:
@@ -5039,6 +5068,13 @@ class AutoPosterApp(ctk.CTk):
                         else:
                             pg = ad_streams["vidaara_url"]
                     vidmoly = ad_streams.get("vidmoly_url")
+                    if not ruby and not pg:
+                        ts_ug, ts_mg, ts_pg = extract_toonstream_all_servers(
+                            show_name, season=season, episode=ep, direct_url=ts_url
+                        )
+                        ruby = ruby or ts_ug
+                        pg = pg or ts_pg
+                        mg = mg or ts_mg
                 elif mode in ("all", "both", "toonstream"):
                     ruby, mg, pg = extract_toonstream_all_servers(
                         show_name, season=season, episode=ep, direct_url=ts_url or ad_url

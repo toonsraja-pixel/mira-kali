@@ -1195,7 +1195,7 @@ def search_animedekho_series(show_name: str) -> Optional[str]:
                     test_url = f"{base}{path}"
                     try:
                         r_try = _animedekho_session.get(test_url, timeout=20)
-                        if r_try.status_code == 200 and len(r_try.text) > 1000 and "404" not in r_try.text:
+                        if r_try.status_code == 200 and len(r_try.text) > 1000 and "<title>404" not in r_try.text:
                             _animedekho_show_cache[show_key] = test_url
                             return test_url
                     except Exception:
@@ -1213,9 +1213,10 @@ _animedekho_ep_maps: dict[tuple[str, int], dict[int, str]] = {}
 
 def get_animedekho_episode_map(show_name: str, season: int = 1, series_url: str = "") -> dict[int, str]:
     """Map episode numbers to direct episode URLs for a given season on AnimeDekho.
-    Handles paginated episode lists by following page=2, page=3, etc."""
-    cache_key = (show_name.lower().strip(), season)
-    if not series_url and cache_key in _animedekho_ep_maps:
+    Handles both legacy /epi/ links, current /episode/ links, paginated lists,
+    and inline multi-season episode JSON embedded on series pages."""
+    cache_key = (series_url.strip().lower() if series_url else show_name.lower().strip(), season)
+    if cache_key in _animedekho_ep_maps:
         return _animedekho_ep_maps[cache_key]
 
     if not series_url:
@@ -1229,16 +1230,40 @@ def get_animedekho_episode_map(show_name: str, season: int = 1, series_url: str 
     season_pattern = re.compile(rf"-{season}x(\d+)/?", re.IGNORECASE)
 
     def _scrape_page(page_url: str) -> bool:
-        """Scrape one page of episode links. Returns True if any found."""
+        """Scrape one page of episode links (inline JSON + DOM links). Returns True if any found."""
         try:
             r = _animedekho_session.get(page_url, timeout=20)
             if r.status_code != 200:
                 return False
             soup = BeautifulSoup(r.text, "html.parser")
             found_any = False
+
+            # 1. Inline season->episodes JSON (contains ALL seasons, even when DOM only renders S1)
+            for sc in soup.find_all("script"):
+                txt = sc.string or ""
+                if '"episode"' in txt and '"url"' in txt and '"season"' in txt:
+                    try:
+                        data = json.loads(txt)
+                        if isinstance(data, dict):
+                            items = data.get(str(season)) or data.get(season) or []
+                            for item in items:
+                                if not isinstance(item, dict):
+                                    continue
+                                ep_n = item.get("episode")
+                                ep_u = item.get("url", "")
+                                if ep_n and ep_u:
+                                    ep_num = int(ep_n)
+                                    full_ep = ep_u if ep_u.startswith("http") else f"{base}{ep_u}"
+                                    if ep_num not in ep_map:
+                                        ep_map[ep_num] = full_ep
+                                        found_any = True
+                    except Exception:
+                        pass
+
+            # 2. DOM <a> links (/episode/ and legacy /epi/)
             for a in soup.find_all("a", href=True):
                 href = a["href"]
-                if "/epi/" in href:
+                if "/episode/" in href or "/epi/" in href:
                     m = season_pattern.search(href)
                     if m:
                         ep_num = int(m.group(1))
@@ -1270,9 +1295,10 @@ def get_animedekho_episode_map(show_name: str, season: int = 1, series_url: str 
 
 
 
-def count_animedekho_episodes(show_name: str, season: int = 1) -> int:
+def count_animedekho_episodes(show_name: str, season: int = 1, direct_url: str = "") -> int:
     """Return highest episode number found on AnimeDekho for a season."""
-    ep_map = get_animedekho_episode_map(show_name, season)
+    s_url = direct_url.strip() if direct_url and ("/series" in direct_url) else ""
+    ep_map = get_animedekho_episode_map(show_name, season, series_url=s_url)
     if ep_map:
         return max(ep_map.keys())
     return 0
@@ -1377,6 +1403,87 @@ def fetch_animedekho_sources(ep_url: str) -> list[dict]:
         return []
 
 
+def _resolve_animedekho_ep_url(
+    show_name: str,
+    season: int = 1,
+    episode: int = 1,
+    direct_url: str = "",
+) -> str:
+    """
+    Resolve the AnimeDekho episode/movie page URL for (show_name, season, episode).
+    Handles /episode/, legacy /epi/, /series/, /series-hindi/, /movie/, and slug probing.
+    """
+    base = ANIMEDEKHO_URL.rstrip("/")
+    d_url = direct_url.strip() if direct_url else ""
+
+    if d_url:
+        if "/movie/" in d_url:
+            return d_url
+        if "/episode/" in d_url or "/epi/" in d_url:
+            m_sxe = re.search(r'-(\d+)x(\d+)(?=/|\?|$)', d_url, re.I)
+            if m_sxe:
+                if int(m_sxe.group(1)) == season and int(m_sxe.group(2)) == episode:
+                    return d_url
+                swapped = re.sub(r'-\d+x\d+(?=/|\?|$)', f'-{season}x{episode}', d_url, count=1)
+                try:
+                    r_sw = _animedekho_session.get(swapped, timeout=10)
+                    if r_sw.status_code == 200 and len(r_sw.text) > 1000 and "<title>404" not in r_sw.text:
+                        return swapped
+                except Exception:
+                    pass
+            else:
+                return d_url
+        elif "/series" in d_url:
+            ep_map = get_animedekho_episode_map(show_name, season, series_url=d_url)
+            if episode in ep_map:
+                return ep_map[episode]
+
+    ep_map = get_animedekho_episode_map(show_name, season)
+    if episode in ep_map:
+        return ep_map[episode]
+
+    c_name = re.sub(r'[\s\ufffd\u2013\u2014\-–—]+(Episode\s*\d+\s*Added!|All\s*Episodes\s*Added!).*$', '', show_name, flags=re.IGNORECASE)
+    c_name = re.sub(r'\s*(season\s*\d+|s\d+)\s*$', '', c_name, flags=re.IGNORECASE).strip()
+    c_name = c_name.replace('\ufffdm', "'m").replace('\ufffds', "'s").replace('Fianc\ufffd', 'Fiance')
+    c_name = re.sub(r'&#8211;|–|—', '-', c_name)
+    c_name = re.sub(r'&#8217;|’|\ufffd', "'", c_name)
+    slug = re.sub(r'[^a-z0-9]+', '-', c_name.lower()).strip('-')
+
+    candidates = [slug, f"{slug}-hindi"]
+    if d_url and ("/series-hindi/" in d_url or "/series/" in d_url):
+        dir_slug = urlparse(d_url).path.strip("/").split("/")[-1]
+        if dir_slug and dir_slug not in candidates:
+            candidates.insert(0, dir_slug)
+    if "thousand-year" in slug or "tybw" in slug or "blood-war" in slug:
+        candidates.insert(0, "bleach-thousand-year-blood-war")
+    elif "bleach" in slug and "bleach" not in candidates:
+        candidates.append("bleach")
+    if "lord-of-mysteries" in slug and "lord-of-mysteries" not in candidates:
+        candidates.append("lord-of-mysteries")
+    if "fiance" in slug or "fianc" in slug:
+        candidates.append("even-though-im-a-super-timid-noble-girl-i-accepted-the-bet-from-my-cunning-fiance")
+        candidates.append("even-though-im-a-super-timid-noble-girl-i-accepted-the-bet-from-my-cunning-fianc")
+    if "dating-sim" in slug:
+        candidates.insert(0, "trapped-in-a-dating-sim-the-world-of-otome-games-is-tough-for-mobs")
+
+    for s in candidates:
+        if not s:
+            continue
+        seasons_to_test = [season]
+        if ("thousand-year" in s or "tybw" in s) and 2 not in seasons_to_test:
+            seasons_to_test.append(2)
+        for sn in seasons_to_test:
+            for ep_prefix in ("episode", "epi"):
+                candidate = f"{base}/{ep_prefix}/{s}-{sn}x{episode}/"
+                try:
+                    r_test = _animedekho_session.get(candidate, timeout=10)
+                    if r_test.status_code == 200 and len(r_test.text) > 1000 and "<title>404" not in r_test.text:
+                        return candidate
+                except Exception:
+                    pass
+    return ""
+
+
 def extract_animedekho_all_streams(
     show_name: str,
     season: int = 1,
@@ -1387,59 +1494,13 @@ def extract_animedekho_all_streams(
     Extract all available streams (ravok.buzz, vidaara, vidmoly) from AnimeDekho.
     Returns dict: {"ravok_url": str|None, "vidaara_url": str|None, "vidmoly_url": str|None}
     """
-    base = ANIMEDEKHO_URL.rstrip("/")
-    ep_url = direct_url.strip() if direct_url else ""
-    if not ep_url or "/epi/" not in ep_url:
-        ep_map = get_animedekho_episode_map(show_name, season)
-        ep_url = ep_map.get(episode, "")
-
-    if not ep_url:
-        c_name = re.sub(r'[\s\ufffd\u2013\u2014\-–—]+(Episode\s*\d+\s*Added!|All\s*Episodes\s*Added!).*$', '', show_name, flags=re.IGNORECASE)
-        c_name = re.sub(r'\s*(season\s*\d+|s\d+)\s*$', '', c_name, flags=re.IGNORECASE).strip()
-        c_name = c_name.replace('\ufffdm', "'m").replace('\ufffds', "'s").replace('Fianc\ufffd', 'Fiance')
-        c_name = re.sub(r'&#8211;|–|—', '-', c_name)
-        c_name = re.sub(r'&#8217;|’|\ufffd', "'", c_name)
-        slug = re.sub(r'[^a-z0-9]+', '-', c_name.lower()).strip('-')
-
-        candidates = [slug, f"{slug}-hindi"]
-        if direct_url and ("/series-hindi/" in direct_url or "/series/" in direct_url):
-            dir_slug = direct_url.strip("/").split("/")[-1]
-            if dir_slug not in candidates:
-                candidates.insert(0, dir_slug)
-        if "thousand-year" in slug or "tybw" in slug or "blood-war" in slug:
-            candidates.insert(0, "bleach-thousand-year-blood-war")
-        elif "bleach" in slug and "bleach" not in candidates:
-            candidates.append("bleach")
-        if "lord-of-mysteries" in slug and "lord-of-mysteries" not in candidates:
-            candidates.append("lord-of-mysteries")
-        if "fiance" in slug or "fianc" in slug:
-            candidates.append("even-though-im-a-super-timid-noble-girl-i-accepted-the-bet-from-my-cunning-fiance")
-            candidates.append("even-though-im-a-super-timid-noble-girl-i-accepted-the-bet-from-my-cunning-fianc")
-        if "dating-sim" in slug:
-            candidates.insert(0, "trapped-in-a-dating-sim-the-world-of-otome-games-is-tough-for-mobs")
-
-        for s in candidates:
-            seasons_to_test = [season]
-            if "thousand-year" in s or "tybw" in s:
-                if 2 not in seasons_to_test:
-                    seasons_to_test.append(2)
-            for sn in seasons_to_test:
-                candidate = f"{base}/epi/{s}-{sn}x{episode}/"
-                try:
-                    r_test = _animedekho_session.get(candidate, timeout=10)
-                    if r_test.status_code == 200 and len(r_test.text) > 1000 and "<title>404" not in r_test.text:
-                        ep_url = candidate
-                        break
-                except Exception:
-                    pass
-            if ep_url:
-                break
-
+    ep_url = _resolve_animedekho_ep_url(show_name, season=season, episode=episode, direct_url=direct_url)
     if not ep_url:
         return {"ravok_url": None, "vidaara_url": None, "vidmoly_url": None}
 
     sources = fetch_animedekho_sources(ep_url)
     res: dict[str, Optional[str]] = {"ravok_url": None, "vidaara_url": None, "vidmoly_url": None}
+    sruby_fallback: Optional[str] = None
 
     for s in sources:
         srv = str(s.get("server", "")).lower()
@@ -1453,6 +1514,11 @@ def extract_animedekho_all_streams(
             if resolved and any(k in resolved for k in ("ravok.buzz", "as-cdn", "vexal.top")):
                 if not res["ravok_url"] or "get2.php" in res["ravok_url"] or not any(k in res["ravok_url"] for k in ("ravok.buzz", "as-cdn", "vexal.top")):
                     res["ravok_url"] = resolved
+        elif "sruby" in srv or "ruby" in srv:
+            if not sruby_fallback:
+                resolved = _resolve_animedekho_embed(emb, ep_url)
+                if resolved and ("rubystm" in resolved or "rubyvidhub" in resolved):
+                    sruby_fallback = convert_ruby_url(resolved) or resolved
         elif "vidara" in srv or "vidaara" in srv:
             resolved = _resolve_animedekho_embed(emb, ep_url)
             if resolved:
@@ -1471,6 +1537,9 @@ def extract_animedekho_all_streams(
             res["vidaara_url"] = emb
         if "vidmoly." in emb and not res["vidmoly_url"]:
             res["vidmoly_url"] = emb
+
+    if not res["ravok_url"] and sruby_fallback:
+        res["ravok_url"] = sruby_fallback
 
     return res
 
@@ -1494,53 +1563,7 @@ def extract_animedekho_stream(
     _animedekho_verify_bypass()
     base = ANIMEDEKHO_URL.rstrip("/")
 
-    ep_url = direct_url.strip() if direct_url else ""
-    if not ep_url or "/epi/" not in ep_url:
-        ep_map = get_animedekho_episode_map(show_name, season)
-        ep_url = ep_map.get(episode, "")
-
-    if not ep_url:
-        c_name = re.sub(r'[\s\ufffd\u2013\u2014\-–—]+(Episode\s*\d+\s*Added!|All\s*Episodes\s*Added!).*$', '', show_name, flags=re.IGNORECASE)
-        c_name = re.sub(r'\s*(season\s*\d+|s\d+)\s*$', '', c_name, flags=re.IGNORECASE).strip()
-        c_name = c_name.replace('\ufffdm', "'m").replace('\ufffds', "'s").replace('Fianc\ufffd', 'Fiance')
-        c_name = re.sub(r'&#8211;|–|—', '-', c_name)
-        c_name = re.sub(r'&#8217;|’|\ufffd', "'", c_name)
-        slug = re.sub(r'[^a-z0-9]+', '-', c_name.lower()).strip('-')
-
-        candidates = [slug, f"{slug}-hindi"]
-        if direct_url and ("/series-hindi/" in direct_url or "/series/" in direct_url):
-            dir_slug = direct_url.strip("/").split("/")[-1]
-            if dir_slug not in candidates:
-                candidates.insert(0, dir_slug)
-        if "thousand-year" in slug or "tybw" in slug or "blood-war" in slug:
-            candidates.insert(0, "bleach-thousand-year-blood-war")
-        elif "bleach" in slug and "bleach" not in candidates:
-            candidates.append("bleach")
-        if "lord-of-mysteries" in slug and "lord-of-mysteries" not in candidates:
-            candidates.append("lord-of-mysteries")
-        if "fiance" in slug or "fianc" in slug:
-            candidates.append("even-though-im-a-super-timid-noble-girl-i-accepted-the-bet-from-my-cunning-fiance")
-            candidates.append("even-though-im-a-super-timid-noble-girl-i-accepted-the-bet-from-my-cunning-fianc")
-        if "dating-sim" in slug:
-            candidates.insert(0, "trapped-in-a-dating-sim-the-world-of-otome-games-is-tough-for-mobs")
-
-        for s in candidates:
-            seasons_to_test = [season]
-            if "thousand-year" in s or "tybw" in s:
-                if 2 not in seasons_to_test:
-                    seasons_to_test.append(2)
-            for sn in seasons_to_test:
-                candidate = f"{base}/epi/{s}-{sn}x{episode}/"
-                try:
-                    r_test = _animedekho_session.get(candidate, timeout=20)
-                    if r_test.status_code == 200 and len(r_test.text) > 1000 and "<title>404" not in r_test.text:
-                        ep_url = candidate
-                        break
-                except Exception:
-                    pass
-            if ep_url:
-                break
-
+    ep_url = _resolve_animedekho_ep_url(show_name, season=season, episode=episode, direct_url=direct_url)
     if not ep_url:
         return None
 
@@ -1626,70 +1649,7 @@ def extract_animedekho_vidmoly_stream(
     _animedekho_verify_bypass()
     base = ANIMEDEKHO_URL.rstrip("/")
 
-    ep_url = ""
-    direct_url_clean = direct_url.strip() if direct_url else ""
-
-    if direct_url_clean:
-        if "/epi/" in direct_url_clean:
-            # Check if this direct_url matches the requested episode
-            ep_match = re.search(rf"-{season}x(\d+)/?", direct_url_clean, re.IGNORECASE)
-            if ep_match and int(ep_match.group(1)) == episode:
-                ep_url = direct_url_clean
-            elif ep_match:
-                # Replace episode number in pattern to match requested episode
-                ep_url = re.sub(rf"-{season}x\d+/?", f"-{season}x{episode}/", direct_url_clean)
-            else:
-                ep_url = direct_url_clean
-        elif "/series" in direct_url_clean:
-            ep_map = get_animedekho_episode_map(show_name, season, series_url=direct_url_clean)
-            ep_url = ep_map.get(episode, "")
-
-    if not ep_url:
-        ep_map = get_animedekho_episode_map(show_name, season)
-        ep_url = ep_map.get(episode, "")
-
-    if not ep_url:
-        c_name = re.sub(r'[\s\ufffd\u2013\u2014\-–—]+(Episode\s*\d+\s*Added!|All\s*Episodes\s*Added!).*$', '', show_name, flags=re.IGNORECASE)
-        c_name = re.sub(r'\s*(season\s*\d+|s\d+)\s*$', '', c_name, flags=re.IGNORECASE).strip()
-        c_name = c_name.replace('\ufffdm', "'m").replace('\ufffds', "'s").replace('Fianc\ufffd', 'Fiance')
-        c_name = re.sub(r'&#8211;|–|—', '-', c_name)
-        c_name = re.sub(r'&#8217;|’|\ufffd', "'", c_name)
-        slug = re.sub(r'[^a-z0-9]+', '-', c_name.lower()).strip('-')
-
-        candidates = [slug, f"{slug}-hindi"]
-        if direct_url and ("/series-hindi/" in direct_url or "/series/" in direct_url):
-            dir_slug = direct_url.strip("/").split("/")[-1]
-            if dir_slug not in candidates:
-                candidates.insert(0, dir_slug)
-        if "thousand-year" in slug or "tybw" in slug or "blood-war" in slug:
-            candidates.insert(0, "bleach-thousand-year-blood-war")
-        elif "bleach" in slug and "bleach" not in candidates:
-            candidates.append("bleach")
-        if "lord-of-mysteries" in slug and "lord-of-mysteries" not in candidates:
-            candidates.append("lord-of-mysteries")
-        if "fiance" in slug or "fianc" in slug:
-            candidates.append("even-though-im-a-super-timid-noble-girl-i-accepted-the-bet-from-my-cunning-fiance")
-            candidates.append("even-though-im-a-super-timid-noble-girl-i-accepted-the-bet-from-my-cunning-fianc")
-        if "dating-sim" in slug:
-            candidates.insert(0, "trapped-in-a-dating-sim-the-world-of-otome-games-is-tough-for-mobs")
-
-        for s in candidates:
-            seasons_to_test = [season]
-            if "thousand-year" in s or "tybw" in s:
-                if 2 not in seasons_to_test:
-                    seasons_to_test.append(2)
-            for sn in seasons_to_test:
-                candidate = f"{base}/epi/{s}-{sn}x{episode}/"
-                try:
-                    r_test = _animedekho_session.get(candidate, timeout=20)
-                    if r_test.status_code == 200 and len(r_test.text) > 1000 and "<title>404" not in r_test.text:
-                        ep_url = candidate
-                        break
-                except Exception:
-                    pass
-            if ep_url:
-                break
-
+    ep_url = _resolve_animedekho_ep_url(show_name, season=season, episode=episode, direct_url=direct_url)
     if not ep_url:
         return None
 
