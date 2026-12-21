@@ -4,11 +4,21 @@ Handles: auth, fetching existing posts/slugs/categories, creating draft posts.
 """
 
 import re
+import time
 import logging
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 from typing import Optional
 
 logger = logging.getLogger(__name__)
+
+
+class _IPv4HTTPAdapter(HTTPAdapter):
+    """HTTPAdapter pinned to IPv4 so flaky IPv6 routes on cloud runners don't stall connections."""
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        pool_kwargs["source_address"] = ("0.0.0.0", 0)
+        return super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
 
 
 # ── PHP serializer (for Taqyeem criteria array) ────────────────────────────
@@ -303,11 +313,28 @@ class WordPressAPI:
         self.session = requests.Session()
         self.session.auth = self.auth
         self.session.headers.update({
-            "User-Agent": "WP-AutoPoster/1.0",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
             "Accept": "application/json",
         })
+        self._retry_cfg = Retry(
+            total=3,
+            connect=3,
+            read=2,
+            backoff_factor=1.5,
+            status_forcelist=[429, 502, 503, 504],
+            allowed_methods=["GET", "HEAD", "OPTIONS"],
+        )
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16, max_retries=self._retry_cfg)
+        self.session.mount("https://", adapter)
+        self.session.mount("http://", adapter)
         self._categories_cache: Optional[dict[str, int]] = None  # name→id
         self._existing_titles_cache: Optional[set[str]] = None
+
+    def _switch_to_ipv4_adapter(self) -> None:
+        """Mount IPv4-only adapters onto self.session when dual-stack/IPv6 stalls."""
+        v4_adapter = _IPv4HTTPAdapter(pool_connections=16, pool_maxsize=16, max_retries=self._retry_cfg)
+        self.session.mount("https://", v4_adapter)
+        self.session.mount("http://", v4_adapter)
 
     @staticmethod
     def parse_existing_post_streams(content: str) -> dict:
@@ -320,20 +347,42 @@ class WordPressAPI:
     # ── Connection test ────────────────────────────────────────────────────
 
     def test_connection(self) -> tuple[bool, str]:
-        """Returns (success, message)."""
-        try:
-            resp = self.session.get(f"{self.base}/users/me", timeout=15)
-            if resp.status_code == 200:
-                name = resp.json().get("name", "Unknown")
-                return True, f"Connected as: {name}"
-            elif resp.status_code == 401:
-                return False, "Authentication failed — check username/app password."
-            else:
-                return False, f"HTTP {resp.status_code}: {resp.text[:200]}"
-        except requests.exceptions.ConnectionError:
-            return False, "Cannot reach the site. Check the URL."
-        except Exception as exc:
-            return False, str(exc)
+        """Returns (success, message). Retries transient network drops and falls back to IPv4 if needed."""
+        url = f"{self.base}/users/me"
+        last_err = "Unknown error"
+
+        for attempt in range(1, 4):
+            try:
+                resp = self.session.get(url, timeout=(10, 20))
+                if resp.status_code == 200:
+                    name = resp.json().get("name", "Unknown")
+                    return True, f"Connected as: {name}"
+                elif resp.status_code == 401:
+                    return False, "Authentication failed — check username/app password."
+                elif resp.status_code in (429, 502, 503, 504) and attempt < 3:
+                    last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
+                else:
+                    return False, f"HTTP {resp.status_code}: {resp.text[:200]}"
+            except requests.exceptions.ConnectionError as exc:
+                last_err = f"Cannot reach the site ({type(exc).__name__}: {exc})"
+                # On first failure, also test forcing IPv4-only in case IPv6 routing stalled
+                if attempt == 1:
+                    try:
+                        self._switch_to_ipv4_adapter()
+                        resp_v4 = self.session.get(url, timeout=(10, 20))
+                        if resp_v4.status_code == 200:
+                            name = resp_v4.json().get("name", "Unknown")
+                            logger.info("WordPress connected via IPv4 fallback.")
+                            return True, f"Connected as: {name}"
+                    except Exception as exc_v4:
+                        last_err = f"Cannot reach the site ({type(exc_v4).__name__}: {exc_v4})"
+            except Exception as exc:
+                last_err = f"{type(exc).__name__}: {exc}"
+
+            if attempt < 3:
+                time.sleep(attempt * 4)
+
+        return False, last_err
 
     # ── Categories ─────────────────────────────────────────────────────────
 

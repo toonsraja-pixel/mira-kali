@@ -84,9 +84,17 @@ def main():
         username=settings["wp_username"],
         app_password=settings["wp_app_password"],
     )
-    ok, msg = api.test_connection()
+    import time as _time
+    ok, msg = False, ""
+    for conn_try in range(1, 4):
+        ok, msg = api.test_connection()
+        if ok:
+            break
+        log.warning("WordPress connection attempt %d/3 failed: %s", conn_try, msg)
+        if conn_try < 3:
+            _time.sleep(conn_try * 10)
     if not ok:
-        log.error("WordPress connection failed: %s", msg)
+        log.error("WordPress connection failed after 3 rounds: %s", msg)
         sys.exit(1)
     log.info("WordPress connected: %s", msg)
 
