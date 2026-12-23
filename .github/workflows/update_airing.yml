@@ -2,15 +2,17 @@ name: Update Airing Posts
 
 on:
   schedule:
-    # Runs 4 times during peak release window (6:00 PM to 12:00 AM IST):
-    # Note: Uses an off-peak minute (:17) to reduce GitHub Actions queue contention.
-    # For exact-to-the-minute runs without GitHub's cron queue delays, trigger
-    # workflow_dispatch from an external cron (e.g. cron-job.org / Cloudflare Cron).
-    # - 12:17 UTC = 05:47 PM IST
-    # - 14:17 UTC = 07:47 PM IST
-    # - 16:17 UTC = 09:47 PM IST
-    # - 18:17 UTC = 11:47 PM IST
-    - cron: '17 12,14,16,18 * * *'
+    # Backup native GitHub cron schedules (including off-peak morning/afternoon UTC
+    # slots that GitHub drops much less often than 12:00-18:00 UTC).
+    # For exact-to-the-minute evening runs without GitHub cron drops/delays,
+    # trigger `workflow_dispatch` via Cloudflare Worker Cron (worker.js) or cron-job.org.
+    # - 04:23 UTC = 09:53 AM IST
+    # - 08:23 UTC = 01:53 PM IST
+    # - 12:23 UTC = 05:53 PM IST
+    # - 14:23 UTC = 07:53 PM IST
+    # - 16:23 UTC = 09:53 PM IST
+    # - 18:23 UTC = 11:53 PM IST
+    - cron: '23 4,8,12,14,16,18 * * *'
   workflow_dispatch:  # also lets you trigger it manually or via external cron API
 
 concurrency:

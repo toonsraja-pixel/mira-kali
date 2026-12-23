@@ -1785,3 +1785,32 @@ html,body{width:100%;height:100%;overflow:hidden;background-color:#050505;font-f
 }
 
 const ORIGINAL_PLAYER_HTML = buildLandingPageHtml(null);
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Cloudflare Cron Trigger -> Instant GitHub Actions workflow_dispatch
+// ─────────────────────────────────────────────────────────────────────────────
+// Set Secret `GITHUB_TOKEN` (PAT with `repo` + `workflow`) in Cloudflare Worker
+// Settings -> Variables & Secrets, and add Cron Triggers (e.g. "30 12,14,16,18 * * *").
+addEventListener("scheduled", (event) => {
+  event.waitUntil(triggerGitHubAiringWorkflow(event));
+});
+
+async function triggerGitHubAiringWorkflow(event) {
+  const token = typeof GITHUB_TOKEN !== "undefined" ? GITHUB_TOKEN : "";
+  if (!token) {
+    console.log("[Cron] GITHUB_TOKEN secret not configured; skipping dispatch.");
+    return;
+  }
+  const url = "https://api.github.com/repos/toonsraja-pixel/mira-kali/actions/workflows/update_airing.yml/dispatches";
+  const resp = await fetch(url, {
+    method: "POST",
+    headers: {
+      "Authorization": "Bearer " + token,
+      "Accept": "application/vnd.github+json",
+      "User-Agent": "Cloudflare-Worker-Cron",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ ref: "main" }),
+  });
+  console.log("[Cron] Triggered update_airing.yml at", new Date(event.scheduledTime).toISOString(), "status:", resp.status);
+}
