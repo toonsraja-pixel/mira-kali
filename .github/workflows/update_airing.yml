@@ -2,10 +2,10 @@ name: Update Airing Posts
 
 on:
   schedule:
-    # Backup native GitHub cron schedules (including off-peak morning/afternoon UTC
-    # slots that GitHub drops much less often than 12:00-18:00 UTC).
-    # For exact-to-the-minute evening runs without GitHub cron drops/delays,
-    # trigger `workflow_dispatch` via Cloudflare Worker Cron (worker.js) or cron-job.org.
+    # Runs 6 times/day (includes off-peak morning/afternoon UTC slots that
+    # GitHub drops much less often than 12:00-18:00 UTC).
+    # For exact-to-the-minute runs without GitHub cron queue delays/drops,
+    # an external scheduler (e.g. cron-job.org) can trigger workflow_dispatch.
     # - 04:23 UTC = 09:53 AM IST
     # - 08:23 UTC = 01:53 PM IST
     # - 12:23 UTC = 05:53 PM IST
